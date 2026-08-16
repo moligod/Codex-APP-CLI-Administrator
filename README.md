@@ -1,11 +1,8 @@
 # Windows 上让 Codex App 内置 CLI 保持管理员权限
 
-- en [English](readme/README.en.md)
-- zh_CN **[简体中文](README.md)**
-- zh_TW [繁體中文](readme/README.zh_TW.md)
+ps：不想看直接发地址让AI读
 
 > 适用于通过 Microsoft Store / MSIX 安装的 Codex Windows 桌面版。
->
 > 相关问题：[openai/codex#25296](https://github.com/openai/codex/issues/25296)
 
 ## 问题表现
