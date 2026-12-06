@@ -38,31 +38,57 @@ sandbox = "elevated"
 
 官方文档说明，Windows 的 `elevated` sandbox 使用专门的低权限沙箱用户和权限边界；这里的 `elevated` 不是“让工具 shell 以 Administrator 运行”。
 
+## 为什么不能直接 `Start-Process ChatGPT.exe`
+
+本仓库早期版本在管理员 PowerShell 里直接按路径运行 `WindowsApps\...\app\ChatGPT.exe`。这样确实能拿到管理员权限，但进程**没有程序包标识（package identity）**，升级时会提示“该进程没有程序包标识符”（[#1](https://github.com/moligod/Codex-APP-CLI-Administrator/issues/1)）。
+
+实测对比（主进程及其子进程 `codex.exe`、`node.exe` 结果一致）：
+
+| 启动方式（均在管理员 PowerShell 中执行） | 管理员 | 程序包标识 |
+|---|---|---|
+| `Start-Process ...\app\ChatGPT.exe`（旧版本方法） | ✅ | ❌ |
+| `Invoke-CommandInDesktopPackage`（当前方法） | ✅ | ✅ |
+
+`Invoke-CommandInDesktopPackage` 是 Windows 自带 Appx 模块的命令，会在指定 MSIX 包的上下文中启动程序，并沿用调用者的管理员令牌，所以两者都能保住。
+
 ## 一次性验证方案
 
-先完全关闭 Codex，然后打开“管理员 PowerShell”，执行：
+先完全关闭 Codex，然后打开“管理员 PowerShell”（Windows PowerShell 5.1，即系统自带的 `powershell.exe`），执行：
 
 ```powershell
-$pkg = Get-AppxPackage -Name OpenAI.Codex
+$pkg = Get-AppxPackage -Name OpenAI.Codex | Sort-Object Version -Descending | Select-Object -First 1
+$app = (Get-AppxPackageManifest $pkg).Package.Applications.Application |
+    Where-Object { $_.Executable -match '(^|[\\/])(ChatGPT|Codex)\.exe$' } |
+    Select-Object -First 1
 
-$exe = @(
-    (Join-Path $pkg.InstallLocation 'app\ChatGPT.exe')
-    (Join-Path $pkg.InstallLocation 'app\Codex.exe')
-) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-
-if (-not $exe) {
-    throw "未在 $($pkg.InstallLocation)\app 下找到 Codex 桌面主程序"
+if (-not $app) {
+    throw "未在 $($pkg.PackageFullName) 的清单中找到 Codex 桌面主程序"
 }
+
+$exe = Join-Path $pkg.InstallLocation ($app.Executable -replace '/', '\')
 
 Get-Process -Name ChatGPT, Codex -ErrorAction SilentlyContinue |
     Stop-Process -Force
+Start-Sleep -Seconds 2
 
-Start-Process -FilePath $exe -ArgumentList @('--do-not-de-elevate')
+Invoke-CommandInDesktopPackage `
+    -PackageFamilyName $pkg.PackageFamilyName `
+    -AppId $app.Id `
+    -Command $exe `
+    -Args '--do-not-de-elevate' `
+    -PreventBreakaway
 ```
 
 重新进入 Codex App 后，让内置 CLI 执行：
 
 ```powershell
+Add-Type -Namespace Win32 -Name Pkg -MemberDefinition @'
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+public static extern int GetCurrentPackageFullName(ref int length, System.Text.StringBuilder name);
+'@
+$len = 256; $sb = [Text.StringBuilder]::new($len)
+$rc = [Win32.Pkg]::GetCurrentPackageFullName([ref]$len, $sb)
+
 $id = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = [Security.Principal.WindowsPrincipal]::new($id)
 
@@ -72,6 +98,7 @@ $principal = [Security.Principal.WindowsPrincipal]::new($id)
         [Security.Principal.WindowsBuiltInRole]::Administrator
     )
     Integrity = (whoami /groups | Select-String 'Mandatory Label').Line
+    Package = if ($rc -eq 0) { $sb.ToString() } else { "无程序包标识 (rc=$rc)" }
 } | Format-List
 ```
 
@@ -79,27 +106,29 @@ $principal = [Security.Principal.WindowsPrincipal]::new($id)
 
 ```text
 IsAdministrator : True
-Mandatory Label\High Mandatory Level
+Integrity       : Mandatory Label\High Mandatory Level ...
+Package         : OpenAI.Codex_<版本号>_x64__2p2nqsd0c76g0
 ```
 
 ## 永久方案：最高权限计划任务 + 桌面快捷方式
 
 下面的脚本只需要运行一次。它会：
 
-1. 创建动态启动脚本，每次自动定位最新版 Codex 安装目录；
+1. 创建动态启动脚本，每次自动定位最新版 Codex 安装目录，并以带程序包标识的方式启动；
 2. 创建 `RunLevel=Highest` 的计划任务；
-3. 创建桌面快捷方式“Codex 管理员启动”；
+3. 创建桌面快捷方式“Codex 管理员启动”（图标另存一份，更新后不会变成空白）；
 4. 以后通过快捷方式启动时不再依赖版本号固定的 `WindowsApps` 路径。
 
 ### 安装
 
-打开“管理员 PowerShell”，粘贴并执行：
+打开“管理员 PowerShell”，粘贴并执行（旧版本用户直接重新执行即可覆盖）：
 
 ```powershell
 $ErrorActionPreference = 'Stop'
 
 $launcherDirectory = Join-Path $env:USERPROFILE '.codex\launchers'
 $launcherPath = Join-Path $launcherDirectory 'start-codex-elevated.ps1'
+$iconPath = Join-Path $launcherDirectory 'codex.ico'
 $taskName = 'Codex Elevated'
 $shortcutPath = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Codex 管理员启动.lnk'
 
@@ -108,33 +137,41 @@ New-Item -ItemType Directory -Path $launcherDirectory -Force | Out-Null
 $launcherContent = @'
 $ErrorActionPreference = 'Stop'
 
-$package = Get-AppxPackage -Name OpenAI.Codex
+$package = Get-AppxPackage -Name OpenAI.Codex | Sort-Object Version -Descending | Select-Object -First 1
 if (-not $package) {
     throw '当前用户未安装 OpenAI.Codex。'
 }
 
-$executable = @(
-    (Join-Path $package.InstallLocation 'app\ChatGPT.exe')
-    (Join-Path $package.InstallLocation 'app\Codex.exe')
-) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-
-if (-not $executable) {
-    throw "未在 $($package.InstallLocation)\app 下找到 Codex 桌面主程序。"
+$app = (Get-AppxPackageManifest $package).Package.Applications.Application |
+    Where-Object { $_.Executable -match '(^|[\\/])(ChatGPT|Codex)\.exe$' } |
+    Select-Object -First 1
+if (-not $app) {
+    throw "未在 $($package.PackageFullName) 的清单中找到 Codex 桌面主程序。"
 }
+
+$executable = Join-Path $package.InstallLocation ($app.Executable -replace '/', '\')
 
 # 必须先关闭 Medium 权限的单实例进程，否则新启动可能只会唤醒旧实例。
 Get-Process -Name ChatGPT, Codex -ErrorAction SilentlyContinue |
     Stop-Process -Force
+Start-Sleep -Seconds 2
 
-Start-Process -FilePath $executable -ArgumentList @('--do-not-de-elevate')
+# 在 MSIX 包上下文中启动：保留管理员令牌，同时具备程序包标识（否则升级会报“没有程序包标识符”）。
+Invoke-CommandInDesktopPackage `
+    -PackageFamilyName $package.PackageFamilyName `
+    -AppId $app.Id `
+    -Command $executable `
+    -Args '--do-not-de-elevate' `
+    -PreventBreakaway
 '@
 
-Set-Content -LiteralPath $launcherPath -Value $launcherContent -Encoding UTF8
+# 用带 BOM 的 UTF-8 保存，避免 Windows PowerShell 5.1 把中文读成乱码。
+[IO.File]::WriteAllText($launcherPath, $launcherContent, [Text.UTF8Encoding]::new($true))
 
 $powershell = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
 $action = New-ScheduledTaskAction `
     -Execute $powershell `
-    -Argument ('-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $launcherPath)
+    -Argument ('-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}"' -f $launcherPath)
 
 $principal = New-ScheduledTaskPrincipal `
     -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) `
@@ -151,31 +188,49 @@ Register-ScheduledTask `
     -Action $action `
     -Principal $principal `
     -Settings $settings `
-    -Description 'Launch Codex Desktop elevated with --do-not-de-elevate.' `
+    -Description 'Launch Codex Desktop elevated (with package identity) and --do-not-de-elevate.' `
     -Force | Out-Null
+
+# 图标另存到启动器目录，避免快捷方式指向带版本号的路径、更新后图标丢失。
+$pkg = Get-AppxPackage -Name OpenAI.Codex | Sort-Object Version -Descending | Select-Object -First 1
+$iconSource = @(
+    (Join-Path $pkg.InstallLocation 'app\ChatGPT.exe')
+    (Join-Path $pkg.InstallLocation 'app\Codex.exe')
+) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+if ($iconSource) {
+    Add-Type -AssemblyName System.Drawing
+    $stream = [IO.File]::Create($iconPath)
+    try { [Drawing.Icon]::ExtractAssociatedIcon($iconSource).Save($stream) } finally { $stream.Close() }
+}
 
 $shell = New-Object -ComObject WScript.Shell
 $shortcut = $shell.CreateShortcut($shortcutPath)
 $shortcut.TargetPath = "$env:SystemRoot\System32\schtasks.exe"
 $shortcut.Arguments = "/run /tn `"$taskName`""
 $shortcut.WorkingDirectory = [Environment]::GetFolderPath('Desktop')
+$shortcut.WindowStyle = 7
 $shortcut.Description = '以管理员权限启动 Codex Desktop'
-
-$pkg = Get-AppxPackage -Name OpenAI.Codex
-$icon = Join-Path $pkg.InstallLocation 'app\ChatGPT.exe'
-if (-not (Test-Path -LiteralPath $icon)) {
-    $icon = Join-Path $pkg.InstallLocation 'app\Codex.exe'
+if (Test-Path -LiteralPath $iconPath) {
+    $shortcut.IconLocation = "$iconPath,0"
 }
-if (Test-Path -LiteralPath $icon) {
-    $shortcut.IconLocation = "$icon,0"
-}
-
 $shortcut.Save()
 
 Write-Host "已创建计划任务：$taskName"
 Write-Host "已创建快捷方式：$shortcutPath"
 Write-Host '以后请只通过该快捷方式启动 Codex。'
 ```
+
+### 可选：登录时自动以管理员启动
+
+Codex 自带的开机自启动走 MSIX 激活路径，只能得到普通权限。想要开机就是管理员权限，在管理员 PowerShell 中执行：
+
+```powershell
+# 给计划任务加上“登录时”触发器
+$user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+Set-ScheduledTask -TaskName 'Codex Elevated' -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $user) | Out-Null
+```
+
+然后到“设置 → 应用 → 启动”里关闭 Codex / ChatGPT 自带的自启动，避免先起一个普通权限实例。
 
 ### 使用
 
@@ -233,11 +288,23 @@ Get-ScheduledTaskInfo -TaskName 'Codex Elevated' |
 
 ### 4. 更新 Codex 后会失效吗？
 
-启动脚本通过 `Get-AppxPackage OpenAI.Codex` 动态获取最新安装目录，并兼容 `ChatGPT.exe` 与 `Codex.exe` 两种文件名，因此不依赖固定版本路径。
+启动脚本通过 `Get-AppxPackage OpenAI.Codex` 动态获取最新安装目录，并从包清单中读取主程序（兼容 `ChatGPT.exe` 与 `Codex.exe`），因此不依赖固定版本路径。
 
-如果未来官方更改包名或主程序目录，需要同步调整候选路径。
+如果未来官方更改包名，需要同步调整 `OpenAI.Codex`。
 
-### 5. 快捷方式启动后仍然是 Medium
+### 5. 升级时提示“该进程没有程序包标识符”
+
+这是旧版本启动脚本直接 `Start-Process ...\ChatGPT.exe` 导致的，见上文“为什么不能直接 `Start-Process ChatGPT.exe`”。重新执行一次“安装”脚本，覆盖为 `Invoke-CommandInDesktopPackage` 版本即可。
+
+### 6. Codex 自动更新后又变回 Medium
+
+Codex 应用内更新完成后会自己重启，重启走的是 MSIX 激活路径，得到的是普通权限实例。这时再点一次“Codex 管理员启动”即可（它会先关闭普通实例再以管理员身份启动）。
+
+### 7. 给 `ChatGPT.exe` 勾选“以管理员身份运行此程序”有用吗？
+
+基本没用。这个兼容性设置写在 `HKCU\...\AppCompatFlags\Layers`，按包含版本号的完整路径匹配，每次更新都会失效；而且开始菜单、自启动、更新重启走的 MSIX 激活路径并不会应用它。
+
+### 8. 快捷方式启动后仍然是 Medium
 
 依次检查：
 
@@ -258,17 +325,20 @@ Get-CimInstance Win32_Process -Filter "Name='ChatGPT.exe'" |
 
 ## 卸载永久启动方案
 
-打开 PowerShell，执行：
+打开管理员 PowerShell，执行：
 
 ```powershell
 $taskName = 'Codex Elevated'
-$launcherPath = Join-Path $env:USERPROFILE '.codex\launchers\start-codex-elevated.ps1'
+$launcherDirectory = Join-Path $env:USERPROFILE '.codex\launchers'
 $shortcutPath = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Codex 管理员启动.lnk'
 
 Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
-Remove-Item -LiteralPath $launcherPath -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath (Join-Path $launcherDirectory 'start-codex-elevated.ps1') -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath (Join-Path $launcherDirectory 'codex.ico') -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath $shortcutPath -Force -ErrorAction SilentlyContinue
 ```
+
+如果之前关闭过 Codex 自带的自启动，可以到“设置 → 应用 → 启动”重新打开。
 
 ## 权限提示
 
@@ -284,6 +354,7 @@ approval_policy = "never"
 ## 参考资料
 
 - [GitHub：Codex Desktop launched elevated still spawns medium-integrity shell（#25296）](https://github.com/openai/codex/issues/25296)
+- [Microsoft Docs：Invoke-CommandInDesktopPackage](https://learn.microsoft.com/powershell/module/appx/invoke-commandindesktoppackage)
 - [OpenAI Docs：Windows sandbox](https://learn.chatgpt.com/docs/windows/windows-sandbox)
 - [OpenAI Docs：Sandboxing](https://learn.chatgpt.com/docs/sandboxing)
 - [OpenAI Docs：Configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference)
