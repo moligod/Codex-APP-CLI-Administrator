@@ -2,6 +2,8 @@
 
 适用于 Microsoft Store / MSIX 版 ChatGPT（应用包 OpenAI.Codex）。两项可单独安装，也可同时使用。
 
+> **推荐直接使用 AI 阅读本仓库。**
+
 | 任务 | 触发时间 | 用途 |
 | --- | --- | --- |
 | **ChatGPT Admin Launch** | 登录 Windows 时 | 请求以管理员身份打开 ChatGPT。已有实例时跳过。 |
