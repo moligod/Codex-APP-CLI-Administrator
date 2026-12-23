@@ -11,7 +11,7 @@ Guard 只匹配 60 秒内由资源管理器启动、带有 `--do-not-de-elevate`
 
 ## 安装
 
-[下载 ZIP](https://github.com/moligod/Codex-APP-CLI-Administrator/archive/refs/heads/main.zip)  并解压。检查脚本后，若文件属性中有“解除锁定”，勾选并应用。在脚本目录打开管理员 PowerShell，按需执行对应的一行。
+右键点击 [ChatGPT-Admin.ps1](https://raw.githubusercontent.com/moligod/Codex-APP-CLI-Administrator/main/ChatGPT-Admin.ps1)，选择“链接另存为”，保留 `.ps1` 后缀。检查脚本后，在脚本所在目录打开管理员 PowerShell，按需执行以下命令。
 
 ```powershell
 .\ChatGPT-Admin.ps1 Install Launch
@@ -22,7 +22,7 @@ Guard 只匹配 60 秒内由资源管理器启动、带有 `--do-not-de-elevate`
 
 ## 验证
 
-重新登录测试 Launch，或完全退出 ChatGPT 后右键选择“以管理员身份运行”测试 Guard。让 Codex 在解压目录运行以下命令。
+重新登录测试 Launch，或完全退出 ChatGPT 后右键选择“以管理员身份运行”测试 Guard。让 Codex 在脚本所在目录运行以下命令。
 
 ```powershell
 .\ChatGPT-Admin.ps1 Check
